@@ -20,8 +20,7 @@
 
 // ------------------------------------------------------------------ CONFIG --
 var CONFIG = {
-   flatsRoots       : [ "D:/telescope_data/flats-triplet",
-                        "Y:/flats-triplet" ],              // <-- library roots
+   flatsRoots       : [ "Y:/flats-triplet" ],             // <-- library roots
    biasDir          : "D:/telescope_data/biases/qhy533m",         // <-- master bias directory
    pixInsightExe    : "C:/Program Files/PixInsight/bin/PixInsight.exe",
    wbppScript       : "C:/Program Files/PixInsight/src/scripts/BatchPreProcessing/WBPP.js",
@@ -31,7 +30,7 @@ var CONFIG = {
    //   {WBPP} script path   {FLAT} raw flat dir   {BIAS} bias dir   {OUT} MASTERS dir
    wbppArgTemplate  : [ "-n",
                         "--automation-mode",
-                        "-r={WBPP},automationMode=true,dir={FLAT},{BIASFILES},outputDirectory={OUT}",
+                        "-r={WBPP},automationMode=true,dir={FLAT},{BIASFILES},outputDirectory={OUT},generateRejectionMaps=false",
                         "--force-exit" ],
 
    // header keywords used for bias selection (adjust if your capture software differs)
@@ -51,6 +50,10 @@ var CONFIG = {
    mastersDirName   : "MASTERS",
    rawDirName       : "FLAT",
 
+   // directory names (case-insensitive) that hold raw subs in older layouts;
+   // normalize flattens their contents into the raw dir
+   nestedRawDirNames : [ "subframes", "flatwizard" ],
+
    // optional scratch directory for WBPP output (set to a path on a disk with
    // plenty of free space, e.g. "C:/wbpp_scratch"; masters are moved back to
    // each session's MASTERS dir afterward). "" = write directly to MASTERS.
@@ -63,9 +66,18 @@ var CONFIG = {
    onlySessions     : [],
    skipIfMastersExist : true,     // don't re-run sessions that already have a MASTERS dir
 
+   // when true, sessions that still have raw subs get their existing masters
+   // moved aside (to <date>/MASTERS_SUPERSEDED) and are re-run through the
+   // pipeline, replacing legacy/manual masters with freshly audited ones
+   supersedeExistingMasters : true,
+
    // verification thresholds (normalized [0,1] median of the master flat)
    medianMin        : 0.15,
    medianMax        : 0.85,
+
+   // delete masters that fail to open after a retry (hard corruption only;
+   // median-range failures are never deleted). Honors dryRun.
+   deleteCorruptMasters : true,
 
    // cleanup behaviour
    dryRun           : true,       // true = report only, touch nothing
@@ -145,10 +157,28 @@ function resolveChildDir( parentDir, configuredName )
 }
 
 // ------------------------------------------------------------------ SCAN ----
-function scanLibrary()
+// includeMastersOnly: also return sessions that have masters but no raws
+// (quarantine-cleared / manually processed), so verify can audit them
+function scanLibrary( includeMastersOnly )
 {
    let sessions = [];
    let multiRoot = CONFIG.flatsRoots.length > 1;
+   function pushMastersOnly( root, date, dateDir )
+   {
+      let mastersName = resolveChildDir( dateDir, CONFIG.mastersDirName );
+      let mDir = dateDir + "/" + mastersName;
+      if ( findMasterFlats( mDir ).length == 0 )
+         return;
+      sessions.push( {
+         date       : date,
+         name       : ( multiRoot ? ( date + " [" + root + "]" ) : date ) + " (masters only)",
+         dateDir    : dateDir,
+         rawDir     : dateDir + "/" + CONFIG.rawDirName,
+         mastersDir : mDir,
+         files      : [],
+         filters    : {}
+      } );
+   }
    for ( let r = 0; r < CONFIG.flatsRoots.length; ++r )
    {
       let root = CONFIG.flatsRoots[r];
@@ -169,25 +199,48 @@ function scanLibrary()
          if ( !File.directoryExists( rawDir ) )
          {
             let loose = listDir( dateDir, false ).filter( hasFitsExtension );
-            let hasSubframes = listDir( dateDir, true )
-                                  .some( n => n.toLowerCase() == "subframes" );
-            if ( loose.length > 0 || hasSubframes )
+            let hasNested = listDir( dateDir, true )
+                               .some( n => CONFIG.nestedRawDirNames.indexOf( n.toLowerCase() ) >= 0 );
+            if ( loose.length > 0 || hasNested )
                console.warningln( dates[i] + " : " +
                   ( loose.length > 0 ? loose.length + " loose FITS file(s)" : "" ) +
-                  ( loose.length > 0 && hasSubframes ? " and " : "" ) +
-                  ( hasSubframes ? "a subframes/ directory" : "" ) +
+                  ( loose.length > 0 && hasNested ? " and " : "" ) +
+                  ( hasNested ? "a nested raw directory (" + CONFIG.nestedRawDirNames.join( "/" ) + ")" : "" ) +
                   " in " + dateDir + " - run mode:\"normalize\" to restructure" );
+            else if ( includeMastersOnly )
+               pushMastersOnly( root, dates[i], dateDir );
             continue;
          }
 
          let files = listDir( rawDir, false ).filter( hasFitsExtension );
          if ( files.length == 0 )
          {
+            let nested = [];
+            for ( let e = 0; e < CONFIG.fitsExtensions.length; ++e )
+               nested = nested.concat(
+                  searchDirectory( rawDir + "/*" + CONFIG.fitsExtensions[e], true ) );
+            if ( nested.length > 0 )
+            {
+               console.warningln( dates[i] + " : " + nested.length + " file(s) nested in subdirectories of " +
+                                  rawDir + " - run mode:\"normalize\" to flatten" );
+               continue;
+            }
+            let sibNested = listDir( dateDir, true )
+                               .some( n => CONFIG.nestedRawDirNames.indexOf( n.toLowerCase() ) >= 0 );
+            if ( sibNested )
+            {
+               console.warningln( dates[i] + " : " + rawDir + " is empty but a nested raw directory (" +
+                                  CONFIG.nestedRawDirNames.join( "/" ) + ") exists in " + dateDir +
+                                  " - run mode:\"normalize\" to restructure" );
+               continue;
+            }
             let q = dateDir + "/" + CONFIG.quarantineDirName;
-            console.warningln( dates[i] + " : FLAT dir exists but is EMPTY" +
+            console.warningln( dates[i] + " : " + rawDir + " exists but is EMPTY" +
                ( File.directoryExists( q )
                    ? " (raws are in " + CONFIG.quarantineDirName + " - already processed)"
                    : " (no quarantine dir found - where did the raws go?)" ) );
+            if ( includeMastersOnly )
+               pushMastersOnly( root, dates[i], dateDir );
             continue;
          }
 
@@ -431,22 +484,67 @@ function selectBiasesForSession( s )
    return out;
 }
 
+// true if every filter in the session has at least one master whose
+// filename contains the filter name (same matching as verification)
+function mastersCoverFilters( s )
+{
+   let masters = findMasterFlats( s.mastersDir );
+   for ( let flt in s.filters )
+   {
+      let found = false;
+      for ( let i = 0; i < masters.length; ++i )
+         if ( masters[i].toLowerCase().indexOf( flt ) >= 0 )
+            found = true;
+      if ( !found )
+         return false;
+   }
+   return true;
+}
+
 // ------------------------------------------------------------------ RUN -----
 function runSession( s )
 {
    let nFilters = 0;
    for ( let f in s.filters )
       ++nFilters;
-   let nMasters = findMasterFlats( s.mastersDir ).length;
-   if ( CONFIG.skipIfMastersExist && nMasters >= nFilters )
+
+   // optionally move existing masters aside so this session regenerates
+   if ( CONFIG.supersedeExistingMasters && s.files.length > 0 )
    {
-      console.writeln( s.name + " : skipped (" + nMasters + " masters cover " + nFilters + " filters)" );
+      let existing = findMasterFlats( s.mastersDir );
+      if ( existing.length > 0 )
+      {
+         if ( CONFIG.dryRun )
+            console.writeln( s.name + " : DRY RUN - would supersede " + existing.length +
+                             " existing master(s) and re-run" );
+         else
+         {
+            let supDir = s.dateDir + "/MASTERS_SUPERSEDED";
+            if ( !File.directoryExists( supDir ) )
+               File.createDirectory( supDir, true );
+            for ( let i = 0; i < existing.length; ++i )
+            {
+               let dst = supDir + "/" + File.extractName( existing[i] ) + File.extractExtension( existing[i] );
+               if ( File.exists( dst ) )
+                  dst = supDir + "/" + File.extractName( existing[i] ) + "_" + Date.now() % 100000 +
+                        File.extractExtension( existing[i] );
+               safeMoveFile( existing[i], dst );
+            }
+            console.writeln( s.name + " : superseded " + existing.length + " existing master(s) -> " + supDir );
+         }
+      }
+   }
+
+   let nMasters = findMasterFlats( s.mastersDir ).length;
+   if ( CONFIG.skipIfMastersExist && nMasters > 0 && mastersCoverFilters( s ) )
+   {
+      console.writeln( s.name + " : skipped (" + nMasters + " masters, all " + nFilters + " filters covered)" );
       return true;
    }
-   if ( nMasters > 0 && nMasters < nFilters )
-      console.warningln( s.name + " : PARTIAL masters (" + nMasters + "/" + nFilters +
-                         " filters) - re-running; stale partial masters will be superseded" );
-   else if ( File.directoryExists( s.mastersDir ) && nMasters == 0 )
+   if ( nMasters > 0 )
+      console.warningln( s.name + " : masters present (" + nMasters + ") but not all " + nFilters +
+                         " filters covered - re-running; stale masters will be superseded" );
+   else if ( File.directoryExists( s.mastersDir ) )
       console.warningln( s.name + " : MASTERS dir exists but is empty (interrupted run?) - re-running" );
 
    let sel = selectBiasesForSession( s );
@@ -546,15 +644,35 @@ function verifySession( s )
    // open each master, check median sanity
    for ( let i = 0; i < masters.length; ++i )
    {
-      let w = ImageWindow.open( masters[i] );
-      if ( w.length == 0 )
+      let w = null;
+      for ( let attempt = 0; attempt < 2 && ( w == null || w.length == 0 ); ++attempt )
+      {
+         try
+         {
+            w = ImageWindow.open( masters[i] );
+         }
+         catch ( e )
+         {
+            w = null;
+         }
+      }
+      if ( w == null || w.length == 0 )
       {
          result.ok = false;
-         result.notes.push( "cannot open " + masters[i] );
+         if ( CONFIG.deleteCorruptMasters && !CONFIG.dryRun )
+         {
+            File.remove( masters[i] );
+            result.notes.push( "CORRUPT master DELETED (failed to open twice): " + masters[i] );
+         }
+         else
+            result.notes.push( "CORRUPT/unreadable master" +
+               ( CONFIG.deleteCorruptMasters ? " - DRY RUN, would delete" : " (delete it and re-run)" ) +
+               ": " + masters[i] );
          continue;
       }
       let med = w[0].mainView.image.median();
-      w[0].forceClose();
+      for ( let k = 0; k < w.length; ++k )   // multi-image XISF: close ALL windows
+         w[k].forceClose();
       if ( med < CONFIG.medianMin || med > CONFIG.medianMax )
       {
          result.ok = false;
@@ -818,18 +936,47 @@ function normalizeSessions()
                        .map( n => dateDir + "/" + n );
 
       let subframesNote = "";
-      if ( !File.directoryExists( dateDir + "/" + rawName ) )
+      let rawDirPath = dateDir + "/" + rawName;
+      if ( File.directoryExists( rawDirPath ) )
+      {
+         // raw dir exists: flatten any files nested in its subdirectories
+         let nested = [];
+         for ( let e = 0; e < CONFIG.fitsExtensions.length; ++e )
+            nested = nested.concat(
+               searchDirectory( rawDirPath + "/*" + CONFIG.fitsExtensions[e], true ) );
+         nested = nested.filter( p => p.substring( 0, p.lastIndexOf( '/' ) ) != rawDirPath );
+         if ( nested.length > 0 )
+         {
+            sources = sources.concat( nested );
+            let dirsSeen = {};
+            for ( let n = 0; n < nested.length; ++n )
+            {
+               let relp = nested[n].substring( rawDirPath.length + 1 );
+               dirsSeen[ relp.substring( 0, relp.indexOf( '/' ) ) ] = true;
+            }
+            let dirNames = [];
+            for ( let dn in dirsSeen )
+               dirNames.push( dn );
+            subframesNote = " (incl. " + nested.length + " nested under " + rawName + "/: " +
+                            dirNames.join( ", " ) + ")";
+            if ( dirNames.length > 1 )
+               console.warningln( "   NOTE: " + dateDir + " has multiple sets (" + dirNames.join( ", " ) +
+                                  ") which will be MERGED into one session - exclude via onlySessions if unwanted" );
+         }
+      }
+      // nested-raw-named siblings (subframes/FlatWizard) are gathered whether
+      // or not a FLAT dir already exists (empty-FLAT + subframes hybrids occur)
       {
          let children = listDir( dateDir, true );
          for ( let d = 0; d < children.length; ++d )
-            if ( children[d].toLowerCase() == "subframes" )
+            if ( CONFIG.nestedRawDirNames.indexOf( children[d].toLowerCase() ) >= 0 )
             {
                let nested = [];
                for ( let e = 0; e < CONFIG.fitsExtensions.length; ++e )
                   nested = nested.concat(
                      searchDirectory( dateDir + "/" + children[d] + "/*" + CONFIG.fitsExtensions[e], true ) );
                sources = sources.concat( nested );
-               subframesNote = " (incl. " + nested.length + " from " + children[d] + "/)";
+               subframesNote += " (incl. " + nested.length + " from " + children[d] + "/)";
                break;
             }
       }
@@ -863,6 +1010,64 @@ function normalizeSessions()
                                  : "normalize complete: " + touched + " folder(s) processed" );
 }
 
+// ------------------------------------------------------------- SUMMARY ------
+// recursive inventory of a date folder: sub count, master count, total bytes
+// of FITS/XISF images (FLAT, quarantine, masters - whatever is present)
+function inventoryDateDir( dateDir )
+{
+   let inv = { subs: 0, masters: 0, bytes: 0 };
+   function walk( dir )
+   {
+      let f = new FileFind;
+      if ( f.begin( dir + "/*" ) )
+         do
+         {
+            if ( f.name == "." || f.name == ".." )
+               continue;
+            if ( f.isDirectory )
+               walk( dir + "/" + f.name );
+            else if ( hasFitsExtension( f.name ) )
+            {
+               inv.bytes += f.size;
+               if ( f.name.toLowerCase().indexOf( "master" ) >= 0 )
+                  ++inv.masters;
+               else
+                  ++inv.subs;
+            }
+         }
+         while ( f.next() );
+   }
+   walk( dateDir );
+   return inv;
+}
+
+function printSessionTable()
+{
+   let multiRoot = CONFIG.flatsRoots.length > 1;
+   console.writeln( "" );
+   console.writeln( "== SESSION SUMMARY ==" );
+   console.writeln( format( "%-45s %10s %8s %10s", "Session", "Subframes", "Masters", "Size(GB)" ) );
+   let tSubs = 0, tMasters = 0, tBytes = 0;
+   for ( let r = 0; r < CONFIG.flatsRoots.length; ++r )
+   {
+      let root = CONFIG.flatsRoots[r];
+      if ( !File.directoryExists( root ) )
+         continue;
+      let dates = listDir( root, true ).filter( isDateFolder ).sort();
+      for ( let i = 0; i < dates.length; ++i )
+      {
+         let inv = inventoryDateDir( root + "/" + dates[i] );
+         let label = multiRoot ? ( dates[i] + " [" + root + "]" ) : dates[i];
+         console.writeln( format( "%-45s %10d %8d %10.2f",
+                          label, inv.subs, inv.masters, inv.bytes / 1073741824 ) );
+         tSubs += inv.subs;
+         tMasters += inv.masters;
+         tBytes += inv.bytes;
+      }
+   }
+   console.writeln( format( "%-45s %10d %8d %10.2f", "TOTAL", tSubs, tMasters, tBytes / 1073741824 ) );
+}
+
 // ------------------------------------------------------------------ MAIN ----
 function main()
 {
@@ -884,10 +1089,13 @@ function main()
       return;
    }
 
-   let sessions = scanLibrary();
+   let sessions = scanLibrary( CONFIG.mode == "verify" );
    reportScan( sessions );
    if ( CONFIG.mode == "scan" )
+   {
+      printSessionTable();
       return;
+   }
 
    if ( ( CONFIG.mode == "run" || CONFIG.mode == "full" ) && !CONFIG.dryRun )
       if ( resolveWbppPath() == null )
@@ -931,6 +1139,8 @@ function main()
    let mf = CONFIG.flatsRoots[0] + "/flat_masters_manifest_" + stamp + ".txt";
    File.writeTextFile( mf, manifest.join( "\n" ) + "\n" );
    console.writeln( "manifest written: " + mf );
+
+   printSessionTable();
 }
 
 main();
